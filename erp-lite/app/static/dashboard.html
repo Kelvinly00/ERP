@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>生产工单进度看板</title>
+<link rel="stylesheet" href="/static/common.css" />
+<style>
+  /* page-specific chart parts not shared with other pages */
+  .fleet-list { display: flex; flex-direction: column; gap: 10px; }
+  .fleet-row { cursor: pointer; padding: 8px 10px; border-radius: 8px; border: 1px solid transparent; }
+  .fleet-row:hover { background: var(--page-plane); }
+  .fleet-row.active { border-color: var(--stage-4); background: var(--page-plane); }
+  .fleet-row-label { display: flex; justify-content: space-between; font-size: 12px; color: var(--text-secondary); margin-bottom: 5px; }
+  .fleet-row-label .val { color: var(--text-primary); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .fleet-track { height: 8px; border-radius: 4px; background: var(--gridline); overflow: hidden; }
+  .fleet-fill { height: 100%; background: var(--stage-4); border-radius: 4px; transition: width 0.3s ease; }
+
+  .bar-rows { display: flex; flex-direction: column; gap: 18px; }
+  .bar-row .stage-label { font-size: 12px; color: var(--text-secondary); margin-bottom: 5px; display: flex; justify-content: space-between; }
+  .bar-row .stage-label .val { color: var(--text-primary); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .track { position: relative; height: 24px; }
+  .base-track { position: absolute; left: 0; top: 0; height: 24px; width: 100%; background: var(--gridline); border-radius: 4px; }
+  .fill { position: absolute; left: 0; top: 0; height: 24px; border-radius: 4px; transition: width 0.4s ease; cursor: default; }
+  .target-line { position: absolute; top: -4px; bottom: -4px; width: 1px; background: var(--baseline); z-index: 2; }
+  .target-line .tgt-label { position: absolute; top: -18px; left: 50%; transform: translateX(-50%); font-size: 10px; color: var(--text-muted); white-space: nowrap; }
+
+  .trend-svg { width: 100%; height: 160px; display: block; }
+  .trend-empty { font-size: 12px; color: var(--text-muted); padding: 20px 0; text-align: center; }
+</style>
+</head>
+<body>
+<div class="viz-root" data-palette="#6da7ec,#3987e5,#256abf,#184f95">
+  <div id="navHost"></div>
+  <h1>生产工单进度看板</h1>
+  <p class="subtitle">左边看全部工单总体完成度，点一个工单看它的裁剪/缝纫/质检/打包细节</p>
+  <div id="authHost"></div>
+
+  <div id="body" hidden>
+    <div class="panel">
+      <h2>全部工单总体完成度（按打包数量 / 计划数量）</h2>
+      <div class="fleet-list" id="fleetList" style="margin-top:12px;"></div>
+    </div>
+
+    <div class="stats">
+      <div class="stat-tile">
+        <div class="label">计划产量</div>
+        <div class="value" id="planValue">—</div>
+      </div>
+      <div class="stat-tile" id="acceptTile">
+        <div class="label">质检良品率（合格/缝纫完成）</div>
+        <div class="value" id="acceptValue">—</div>
+      </div>
+      <div class="stat-tile status-warning">
+        <div class="label"><span class="icon">⚠</span>缝纫不良数</div>
+        <div class="value" id="defectValue">—</div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <p class="chart-title" id="chartTitle" style="font-size:14px;font-weight:600;margin:0 0 2px;">流程进度</p>
+      <p style="font-size:12px;color:var(--text-muted);margin:0 0 18px;">竖线为该工单的计划数量；条形颜色越深代表流程越靠后的环节</p>
+      <div class="bar-rows" id="barRows"></div>
+      <button class="toggle-link" id="toggleTableBtn" hidden>显示数据表格</button>
+      <table class="data-table" id="dataTable" hidden style="margin-top:10px;">
+        <thead><tr><th>环节</th><th>数量</th><th>占计划比例</th></tr></thead>
+        <tbody id="dataTableBody"></tbody>
+      </table>
+    </div>
+
+    <div class="panel">
+      <p class="chart-title" style="font-size:14px;font-weight:600;margin:0 0 2px;">近期缝纫日产量趋势</p>
+      <p style="font-size:12px;color:var(--text-muted);margin:0 0 12px;">按天汇总该工单的缝纫产量记录</p>
+      <svg class="trend-svg" id="trendSvg"></svg>
+      <div class="trend-empty" id="trendEmpty" hidden>暂无缝纫产量记录</div>
+    </div>
+  </div>
+</div>
+
+<div class="tooltip" id="tooltip"></div>
+
+<script src="/static/common.js"></script>
+<script>
+let selectedWoId = null;
+const tooltip = document.getElementById("tooltip");
+
+function showTooltip(e, text) {
+  tooltip.textContent = text;
+  tooltip.classList.add("show");
+  moveTooltip(e);
+}
+function moveTooltip(e) {
+  tooltip.style.left = (e.clientX + 14) + "px";
+  tooltip.style.top = (e.clientY + 14) + "px";
+}
+function hideTooltip() { tooltip.classList.remove("show"); }
+
+const STAGES = [
+  { key: "cut_qty", label: "裁剪", varColor: "--stage-1" },
+  { key: "sewn_qty", label: "缝纫", varColor: "--stage-2" },
+  { key: "qc_accepted_qty", label: "质检合格", varColor: "--stage-3" },
+  { key: "packed_qty", label: "打包", varColor: "--stage-4" },
+];
+
+async function loadFleetOverview() {
+  const list = await api("/api/manufacturing/work-orders/?limit=200");
+  if (!list.length) {
+    document.getElementById("fleetList").innerHTML = '<p class="status-line">还没有工单，去"员工录入"页或 API 文档创建一个</p>';
+    return [];
+  }
+  const progresses = await Promise.all(
+    list.map(wo => api(`/api/manufacturing/work-orders/${wo.id}/progress`).catch(() => null))
+  );
+  const rows = list.map((wo, i) => ({ wo, progress: progresses[i] })).filter(r => r.progress);
+  const container = document.getElementById("fleetList");
+  container.innerHTML = "";
+  rows.forEach(({ wo, progress }) => {
+    const pct = wo.qty_to_produce ? Math.min(100, (progress.packed_qty / wo.qty_to_produce) * 100) : 0;
+    const row = document.createElement("div");
+    row.className = "fleet-row" + (String(wo.id) === String(selectedWoId) ? " active" : "");
+    row.innerHTML = `
+      <div class="fleet-row-label">
+        <span>${wo.name} · ${wo.item_code || "无款号"}</span>
+        <span class="val">${pct.toFixed(0)}%</span>
+      </div>
+      <div class="fleet-track"><div class="fleet-fill" style="width:${pct}%"></div></div>
+    `;
+    row.addEventListener("click", () => selectWorkOrder(wo.id));
+    container.appendChild(row);
+  });
+  return rows.map(r => r.wo);
+}
+
+async function selectWorkOrder(id) {
+  selectedWoId = id;
+  await Promise.all([renderDetail(id), renderTrend(id), loadFleetOverview()]);
+}
+
+async function renderDetail(id) {
+  const p = await api(`/api/manufacturing/work-orders/${id}/progress`);
+  document.getElementById("chartTitle").textContent = `${p.work_order} 流程进度`;
+  document.getElementById("planValue").textContent = p.qty_to_produce.toLocaleString();
+  document.getElementById("defectValue").textContent = p.defect_qty.toLocaleString();
+
+  const acceptRate = p.sewn_qty ? (p.qc_accepted_qty / p.sewn_qty) * 100 : 0;
+  const acceptEl = document.getElementById("acceptValue");
+  acceptEl.textContent = p.sewn_qty ? acceptRate.toFixed(1) + "%" : "—";
+  const acceptTile = document.getElementById("acceptTile");
+  acceptTile.classList.remove("status-good", "status-warning", "status-critical");
+  if (p.sewn_qty) {
+    if (acceptRate >= 95) acceptTile.classList.add("status-good");
+    else if (acceptRate >= 85) acceptTile.classList.add("status-warning");
+    else acceptTile.classList.add("status-critical");
+  }
+
+  const domainMax = Math.max(p.qty_to_produce, p.cut_qty, p.sewn_qty, p.qc_accepted_qty, p.packed_qty, 1);
+  const targetPct = (p.qty_to_produce / domainMax) * 100;
+
+  const container = document.getElementById("barRows");
+  container.innerHTML = "";
+  const tableBody = document.getElementById("dataTableBody");
+  tableBody.innerHTML = "";
+
+  STAGES.forEach((stage, i) => {
+    const value = p[stage.key] || 0;
+    const pct = (value / domainMax) * 100;
+    const pctOfPlan = p.qty_to_produce ? ((value / p.qty_to_produce) * 100) : 0;
+
+    const row = document.createElement("div");
+    row.className = "bar-row";
+    row.innerHTML = `
+      <div class="stage-label"><span>${stage.label}</span><span class="val">${value.toLocaleString()} 件 · ${pctOfPlan.toFixed(0)}%</span></div>
+      <div class="track">
+        <div class="base-track"></div>
+        <div class="fill" style="width:${pct}%; background:var(${stage.varColor});"></div>
+        <div class="target-line" style="left:${targetPct}%;">
+          ${i === 0 ? `<span class="tgt-label">计划 ${p.qty_to_produce.toLocaleString()}</span>` : ""}
+        </div>
+      </div>
+    `;
+    const fillEl = row.querySelector(".fill");
+    fillEl.addEventListener("mouseenter", (e) => showTooltip(e, `${stage.label}: ${value.toLocaleString()} 件 (${pctOfPlan.toFixed(1)}% 计划)`));
+    fillEl.addEventListener("mousemove", moveTooltip);
+    fillEl.addEventListener("mouseleave", hideTooltip);
+    container.appendChild(row);
+
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td>${stage.label}</td><td>${value.toLocaleString()}</td><td>${pctOfPlan.toFixed(1)}%</td>`;
+    tableBody.appendChild(tr);
+  });
+
+  document.getElementById("toggleTableBtn").hidden = false;
+}
+
+async function renderTrend(id) {
+  const rows = await api(`/api/manufacturing/sewing-output?work_order_id=${id}&limit=200`);
+  const svg = document.getElementById("trendSvg");
+  const empty = document.getElementById("trendEmpty");
+  if (!rows.length) {
+    svg.innerHTML = "";
+    empty.hidden = false;
+    return;
+  }
+  empty.hidden = true;
+
+  const byDate = {};
+  rows.forEach(r => {
+    const d = (r.report_date || "").slice(0, 10);
+    byDate[d] = (byDate[d] || 0) + (r.produced_qty || 0);
+  });
+  const points = Object.keys(byDate).sort().map(d => ({ date: d, qty: byDate[d] })).slice(-14);
+  renderTrendChart(svg, points);
+}
+
+function renderTrendChart(svgEl, points) {
+  const W = 640, H = 160, padL = 44, padR = 10, padT = 10, padB = 26;
+  const innerW = W - padL - padR, innerH = H - padT - padB;
+  const maxY = Math.max(...points.map(p => p.qty), 1);
+  const stepX = points.length > 1 ? innerW / (points.length - 1) : 0;
+  const xAt = i => points.length > 1 ? padL + i * stepX : padL + innerW / 2;
+  const yAt = v => padT + innerH - (v / maxY) * innerH;
+
+  let gridlines = "";
+  const ticks = 4;
+  for (let t = 0; t <= ticks; t++) {
+    const v = Math.round((maxY / ticks) * t);
+    const y = yAt(v);
+    gridlines += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--gridline)" stroke-width="1"/>`;
+    gridlines += `<text x="${padL - 8}" y="${y + 3}" text-anchor="end" font-size="10" fill="var(--text-muted)">${v}</text>`;
+  }
+
+  const pathD = points.map((p, i) => `${i === 0 ? "M" : "L"} ${xAt(i)} ${yAt(p.qty)}`).join(" ");
+
+  let dots = "";
+  points.forEach((p, i) => {
+    dots += `<circle class="trend-dot" data-i="${i}" cx="${xAt(i)}" cy="${yAt(p.qty)}" r="4" fill="var(--stage-2)" stroke="var(--surface-1)" stroke-width="2"></circle>`;
+  });
+
+  let xlabels = "";
+  const labelEvery = Math.max(1, Math.ceil(points.length / 6));
+  points.forEach((p, i) => {
+    if (i % labelEvery === 0 || i === points.length - 1) {
+      xlabels += `<text x="${xAt(i)}" y="${H - 6}" text-anchor="middle" font-size="10" fill="var(--text-muted)">${p.date.slice(5)}</text>`;
+    }
+  });
+
+  svgEl.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svgEl.innerHTML = `${gridlines}<path d="${pathD}" fill="none" stroke="var(--stage-2)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>${dots}${xlabels}`;
+
+  svgEl.querySelectorAll(".trend-dot").forEach(dot => {
+    const i = Number(dot.dataset.i);
+    dot.addEventListener("mouseenter", (e) => showTooltip(e, `${points[i].date}: ${points[i].qty.toLocaleString()} 件`));
+    dot.addEventListener("mousemove", moveTooltip);
+    dot.addEventListener("mouseleave", hideTooltip);
+  });
+}
+
+document.getElementById("toggleTableBtn").addEventListener("click", () => {
+  const table = document.getElementById("dataTable");
+  const btn = document.getElementById("toggleTableBtn");
+  const showing = !table.hidden;
+  table.hidden = showing;
+  btn.textContent = showing ? "显示数据表格" : "隐藏数据表格";
+});
+
+async function init() {
+  document.getElementById("body").hidden = false;
+  const list = await loadFleetOverview();
+  if (list.length) {
+    await selectWorkOrder(list[0].id);
+  }
+}
+
+initPage("/dashboard", init);
+</script>
+</body>
+</html>

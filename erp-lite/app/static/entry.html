@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>员工录入 - ERP Lite</title>
+<link rel="stylesheet" href="/static/common.css" />
+</head>
+<body>
+<div class="viz-root">
+  <div id="navHost"></div>
+  <h1>员工录入</h1>
+  <p class="subtitle">选好工单后，裁剪 / 缝纫 / 质检 / 打包 分别填数字提交，不用碰接口文档</p>
+  <div id="authHost"></div>
+
+  <div class="panel" id="woPanel" hidden>
+    <div class="row">
+      <div class="field" style="flex:1 1 280px;">
+        <label for="woSelect">当前工单</label>
+        <select id="woSelect"></select>
+      </div>
+      <div class="field">
+        <label>&nbsp;</label>
+        <button class="secondary" id="refreshWoBtn">刷新工单列表</button>
+      </div>
+    </div>
+    <div class="status-line" id="statusLine"></div>
+  </div>
+
+  <div class="card-grid" id="formsHost" hidden></div>
+</div>
+
+<div class="tooltip" id="tooltip"></div>
+
+<script src="/static/common.js"></script>
+<script>
+const statusLine = document.getElementById("statusLine");
+const woPanel = document.getElementById("woPanel");
+const formsHost = document.getElementById("formsHost");
+const woSelect = document.getElementById("woSelect");
+
+function setStatus(msg, isError) {
+  statusLine.textContent = msg || "";
+  statusLine.classList.toggle("error", !!isError);
+}
+
+// Each card: title, color dot, create endpoint, optional submit-after-create,
+// list endpoint (for the "最近提交" mini table), fields for the form + table columns.
+const CARDS = [
+  {
+    key: "cutting",
+    title: "裁剪单",
+    color: "var(--stage-1)",
+    createUrl: "/api/manufacturing/cutting-orders/",
+    listUrl: "/api/manufacturing/cutting-orders/",
+    autoSubmit: (id) => `/api/manufacturing/cutting-orders/${id}/submit`,
+    fields: [
+      { name: "fabric_item_code", label: "面料款号", type: "text", placeholder: "FAB-001" },
+      { name: "qty_layers", label: "铺布层数", type: "number" },
+      { name: "qty_pieces_planned", label: "计划裁片数", type: "number" },
+      { name: "qty_pieces_actual", label: "实际裁片数", type: "number" },
+    ],
+    columns: [
+      { key: "name", label: "单号" },
+      { key: "qty_pieces_actual", label: "实裁数量" },
+      { key: "creation", label: "时间" },
+    ],
+  },
+  {
+    key: "sewing",
+    title: "缝纫产量",
+    color: "var(--stage-2)",
+    createUrl: "/api/manufacturing/sewing-output",
+    listUrl: "/api/manufacturing/sewing-output",
+    fields: [
+      { name: "sewing_line", label: "缝纫线别", type: "text", placeholder: "L1" },
+      { name: "operator", label: "操作员", type: "text", placeholder: "张三" },
+      { name: "produced_qty", label: "完成数量", type: "number" },
+      { name: "defect_qty", label: "不良数量", type: "number" },
+    ],
+    columns: [
+      { key: "sewing_line", label: "线别" },
+      { key: "produced_qty", label: "数量" },
+      { key: "operator", label: "操作员" },
+    ],
+  },
+  {
+    key: "qc",
+    title: "质检单",
+    color: "var(--stage-3)",
+    createUrl: "/api/manufacturing/quality-inspections/",
+    listUrl: "/api/manufacturing/quality-inspections/",
+    autoSubmit: (id) => `/api/manufacturing/quality-inspections/${id}/submit`,
+    fields: [
+      { name: "inspection_type", label: "检验类型", type: "select", options: ["In Process", "Final"] },
+      { name: "sample_size", label: "抽样数量", type: "number" },
+      { name: "qty_accepted", label: "合格数量", type: "number" },
+      { name: "qty_rejected", label: "不合格数量", type: "number" },
+      { name: "result", label: "检验结果", type: "select", options: ["Accepted", "Rejected"] },
+    ],
+    columns: [
+      { key: "name", label: "单号" },
+      { key: "qty_accepted", label: "合格" },
+      { key: "result", label: "结果" },
+    ],
+  },
+  {
+    key: "packing",
+    title: "打包单",
+    color: "var(--stage-4)",
+    createUrl: "/api/manufacturing/packing-lists/",
+    listUrl: "/api/manufacturing/packing-lists/",
+    autoSubmit: (id) => `/api/manufacturing/packing-lists/${id}/submit`,
+    fields: [
+      { name: "carton_no", label: "箱号", type: "text", placeholder: "CTN-001" },
+      { name: "qty_packed", label: "打包数量", type: "number" },
+      { name: "gross_weight", label: "毛重(kg)", type: "number" },
+    ],
+    columns: [
+      { key: "carton_no", label: "箱号" },
+      { key: "qty_packed", label: "数量" },
+      { key: "gross_weight", label: "毛重" },
+    ],
+  },
+];
+
+function buildCard(cfg) {
+  const card = document.createElement("div");
+  card.className = "card";
+  card.innerHTML = `<h2><span class="dot" style="background:${cfg.color}"></span>${cfg.title}</h2>`;
+
+  const grid = document.createElement("div");
+  grid.className = "form-grid";
+  grid.style.marginTop = "10px";
+  const inputs = {};
+  cfg.fields.forEach(f => {
+    const field = document.createElement("div");
+    field.className = "field";
+    const label = document.createElement("label");
+    label.textContent = f.label;
+    let input;
+    if (f.type === "select") {
+      input = document.createElement("select");
+      f.options.forEach(o => {
+        const opt = document.createElement("option");
+        opt.value = o; opt.textContent = o;
+        input.appendChild(opt);
+      });
+    } else {
+      input = document.createElement("input");
+      input.type = f.type;
+      if (f.placeholder) input.placeholder = f.placeholder;
+      if (f.type === "number") { input.step = "any"; input.value = "0"; }
+    }
+    inputs[f.name] = input;
+    field.appendChild(label);
+    field.appendChild(input);
+    grid.appendChild(field);
+  });
+  card.appendChild(grid);
+
+  const submitBtn = document.createElement("button");
+  submitBtn.textContent = "提交";
+  submitBtn.style.width = "100%";
+  card.appendChild(submitBtn);
+
+  const cardStatus = document.createElement("div");
+  cardStatus.className = "status-line";
+  card.appendChild(cardStatus);
+
+  const table = document.createElement("table");
+  table.className = "data-table";
+  table.style.marginTop = "10px";
+  table.innerHTML = `<thead><tr>${cfg.columns.map(c => `<th>${c.label}</th>`).join("")}</tr></thead><tbody></tbody>`;
+  card.appendChild(table);
+
+  submitBtn.addEventListener("click", async () => {
+    const woId = Number(woSelect.value);
+    if (!woId) { cardStatus.textContent = "请先选择工单"; cardStatus.classList.add("error"); return; }
+    const payload = { work_order_id: woId };
+    for (const f of cfg.fields) {
+      const el = inputs[f.name];
+      payload[f.name] = f.type === "number" ? Number(el.value || 0) : el.value;
+    }
+    submitBtn.disabled = true;
+    cardStatus.classList.remove("error");
+    cardStatus.textContent = "提交中…";
+    try {
+      const created = await api(cfg.createUrl, { method: "POST", body: JSON.stringify(payload) });
+      if (cfg.autoSubmit && created.id) {
+        await api(cfg.autoSubmit(created.id), { method: "POST" });
+      }
+      cardStatus.textContent = "已保存 " + (created.name || "");
+      showToast(cfg.title + " 提交成功");
+      cfg.fields.forEach(f => {
+        if (f.type === "number") inputs[f.name].value = "0";
+        else if (f.type === "text") inputs[f.name].value = "";
+      });
+      await refreshCardTable(cfg, table, woId);
+    } catch (e) {
+      cardStatus.textContent = "失败: " + e.message;
+      cardStatus.classList.add("error");
+      showToast(cfg.title + " 提交失败: " + e.message, true);
+    } finally {
+      submitBtn.disabled = false;
+    }
+  });
+
+  return { card, table };
+}
+
+async function refreshCardTable(cfg, table, woId) {
+  try {
+    const rows = await api(`${cfg.listUrl}?work_order_id=${woId}&limit=5`);
+    const sorted = rows.slice().reverse();
+    const tbody = table.querySelector("tbody");
+    tbody.innerHTML = sorted.map(r =>
+      `<tr>${cfg.columns.map(c => `<td>${r[c.key] != null ? r[c.key] : ""}</td>`).join("")}</tr>`
+    ).join("") || `<tr><td colspan="${cfg.columns.length}" style="color:var(--text-muted)">暂无记录</td></tr>`;
+  } catch (e) {
+    // non-fatal, leave table as-is
+  }
+}
+
+const cardHandles = [];
+
+function buildForms() {
+  formsHost.innerHTML = "";
+  cardHandles.length = 0;
+  CARDS.forEach(cfg => {
+    const { card, table } = buildCard(cfg);
+    formsHost.appendChild(card);
+    cardHandles.push({ cfg, table });
+  });
+}
+
+async function refreshAllTables() {
+  const woId = Number(woSelect.value);
+  if (!woId) return;
+  for (const { cfg, table } of cardHandles) {
+    await refreshCardTable(cfg, table, woId);
+  }
+}
+
+async function loadWorkOrders() {
+  setStatus("加载工单中…");
+  try {
+    const list = await api("/api/manufacturing/work-orders/?limit=200");
+    woSelect.innerHTML = "";
+    if (!list.length) {
+      woSelect.innerHTML = "<option value=''>暂无工单，请管理员先创建</option>";
+      setStatus("暂无工单");
+      return;
+    }
+    list.slice().reverse().forEach(wo => {
+      const opt = document.createElement("option");
+      opt.value = wo.id;
+      opt.textContent = `${wo.name} · ${wo.item_code || "无款号"} · 计划 ${wo.qty_to_produce}`;
+      woSelect.appendChild(opt);
+    });
+    setStatus("");
+    await refreshAllTables();
+  } catch (e) {
+    setStatus("加载失败: " + e.message, true);
+  }
+}
+
+woSelect && woSelect.addEventListener("change", refreshAllTables);
+document.getElementById("refreshWoBtn").addEventListener("click", loadWorkOrders);
+
+function init() {
+  woPanel.hidden = false;
+  formsHost.hidden = false;
+  buildForms();
+  loadWorkOrders();
+}
+
+initPage("/entry", init);
+</script>
+</body>
+</html>

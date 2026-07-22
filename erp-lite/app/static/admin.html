@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>管理员导入 - ERP Lite</title>
+<link rel="stylesheet" href="/static/common.css" />
+</head>
+<body>
+<div class="viz-root">
+  <div id="navHost"></div>
+  <h1>管理员导入</h1>
+  <p class="subtitle">批量导入基础数据 / 生产日志，以及给车间员工开账号</p>
+  <div id="authHost"></div>
+
+  <div id="adminBody" hidden>
+
+    <div class="panel">
+      <h2>批量导入</h2>
+      <p class="status-line" style="margin-top:0;">粘贴逗号分隔(CSV)数据，第一行是表头；也可以直接选文件读入</p>
+
+      <div class="row" style="margin-bottom:10px;">
+        <div class="field">
+          <label for="dataType">数据类型</label>
+          <select id="dataType"></select>
+        </div>
+        <div class="field">
+          <label for="csvFile">或选择 CSV 文件</label>
+          <input type="file" id="csvFile" accept=".csv,text/csv" />
+        </div>
+      </div>
+
+      <div class="field wide" style="margin-bottom:10px;">
+        <label id="fieldsHint"></label>
+        <button class="secondary" id="fillSampleBtn" style="width:fit-content;">填入示例表头</button>
+      </div>
+
+      <textarea id="csvInput" rows="8" style="width:100%;" placeholder="item_code,item_name,uom&#10;FAB-001,棉布,Meter"></textarea>
+
+      <div class="row" style="margin-top:10px;">
+        <button class="secondary" id="previewBtn">预览</button>
+        <button id="uploadBtn">开始上传</button>
+      </div>
+
+      <div class="status-line" id="uploadStatus"></div>
+
+      <table class="data-table" id="previewTable" hidden style="margin-top:12px;">
+        <thead></thead><tbody></tbody>
+      </table>
+
+      <div id="resultBox" hidden style="margin-top:12px;">
+        <p class="status-line ok" id="resultSummary"></p>
+        <table class="data-table" id="errorTable" hidden>
+          <thead><tr><th>行号</th><th>错误信息</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>员工账号管理</h2>
+      <p class="status-line" style="margin-top:0;">给车间员工开一个只带对应角色的账号，登录"员工录入"页面用</p>
+
+      <div class="form-grid">
+        <div class="field">
+          <label for="newUsername">用户名</label>
+          <input id="newUsername" placeholder="cutting01" />
+        </div>
+        <div class="field">
+          <label for="newFullname">姓名</label>
+          <input id="newFullname" placeholder="张三" />
+        </div>
+        <div class="field">
+          <label for="newPassword">初始密码</label>
+          <input id="newPassword" type="text" placeholder="至少6位" />
+        </div>
+        <div class="field wide">
+          <label>角色</label>
+          <div class="row" id="roleChecks"></div>
+        </div>
+      </div>
+      <button id="createUserBtn">创建账号</button>
+      <div class="status-line" id="userStatus"></div>
+
+      <table class="data-table" id="usersTable" style="margin-top:14px;">
+        <thead><tr><th>用户名</th><th>姓名</th><th>角色</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+
+  </div>
+</div>
+
+<script src="/static/common.js"></script>
+<script>
+const DATA_TYPES = {
+  item: {
+    label: "物料 Item",
+    endpoint: "/api/inventory/items/bulk",
+    fields: [
+      { name: "item_code", type: "string" },
+      { name: "item_name", type: "string" },
+      { name: "uom", type: "string" },
+      { name: "item_group", type: "string" },
+      { name: "standard_rate", type: "number" },
+    ],
+    sample: "item_code,item_name,uom,item_group,standard_rate\nFAB-001,棉布,Meter,面料,12\nFAB-002,涤纶,Meter,面料,9.5",
+  },
+  warehouse: {
+    label: "仓库 Warehouse",
+    endpoint: "/api/inventory/warehouses/bulk",
+    fields: [{ name: "warehouse_name", type: "string" }],
+    sample: "warehouse_name\n原料仓\n成品仓",
+  },
+  customer: {
+    label: "客户 Customer",
+    endpoint: "/api/sales-crm/customers/bulk",
+    fields: [
+      { name: "customer_name", type: "string" },
+      { name: "customer_group", type: "string" },
+      { name: "territory", type: "string" },
+    ],
+    sample: "customer_name,customer_group,territory\nABC Trading,批发,华东",
+  },
+  supplier: {
+    label: "供应商 Supplier",
+    endpoint: "/api/sales-crm/suppliers/bulk",
+    fields: [
+      { name: "supplier_name", type: "string" },
+      { name: "supplier_group", type: "string" },
+    ],
+    sample: "supplier_name,supplier_group\n宏大面料厂,面料",
+  },
+  sewing_output: {
+    label: "缝纫产量记录 Sewing Output",
+    endpoint: "/api/manufacturing/sewing-output/bulk",
+    fields: [
+      { name: "work_order_id", type: "number" },
+      { name: "sewing_line", type: "string" },
+      { name: "operator", type: "string" },
+      { name: "produced_qty", type: "number" },
+      { name: "defect_qty", type: "number" },
+    ],
+    sample: "work_order_id,sewing_line,operator,produced_qty,defect_qty\n1,L1,张三,300,5\n1,L2,李四,280,3",
+  },
+};
+
+const dataTypeSelect = document.getElementById("dataType");
+const fieldsHint = document.getElementById("fieldsHint");
+const csvInput = document.getElementById("csvInput");
+const uploadStatus = document.getElementById("uploadStatus");
+const previewTable = document.getElementById("previewTable");
+const resultBox = document.getElementById("resultBox");
+
+Object.entries(DATA_TYPES).forEach(([key, cfg]) => {
+  const opt = document.createElement("option");
+  opt.value = key; opt.textContent = cfg.label;
+  dataTypeSelect.appendChild(opt);
+});
+
+function updateHint() {
+  const cfg = DATA_TYPES[dataTypeSelect.value];
+  fieldsHint.textContent = "字段: " + cfg.fields.map(f => f.name).join(", ");
+  previewTable.hidden = true;
+  resultBox.hidden = true;
+}
+dataTypeSelect.addEventListener("change", updateHint);
+updateHint();
+
+document.getElementById("fillSampleBtn").addEventListener("click", () => {
+  csvInput.value = DATA_TYPES[dataTypeSelect.value].sample;
+});
+
+document.getElementById("csvFile").addEventListener("change", (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => { csvInput.value = reader.result; };
+  reader.readAsText(file, "utf-8");
+});
+
+function parseCsv(text) {
+  const lines = text.split(/\r?\n/).map(l => l.trim()).filter(l => l.length > 0);
+  if (lines.length < 2) return { headers: [], rows: [] };
+  const headers = lines[0].split(",").map(h => h.trim());
+  const rows = lines.slice(1).map(line => {
+    const cells = line.split(",").map(c => c.trim());
+    const obj = {};
+    headers.forEach((h, i) => { obj[h] = cells[i] !== undefined ? cells[i] : ""; });
+    return obj;
+  });
+  return { headers, rows };
+}
+
+function coerceRows(rows, cfg) {
+  const typeByName = Object.fromEntries(cfg.fields.map(f => [f.name, f.type]));
+  return rows.map(row => {
+    const out = {};
+    for (const [k, v] of Object.entries(row)) {
+      if (!(k in typeByName)) continue;
+      out[k] = typeByName[k] === "number" ? Number(v || 0) : v;
+    }
+    return out;
+  });
+}
+
+function renderPreview(headers, rows) {
+  const thead = previewTable.querySelector("thead");
+  const tbody = previewTable.querySelector("tbody");
+  thead.innerHTML = "<tr>" + headers.map(h => `<th>${h}</th>`).join("") + "</tr>";
+  tbody.innerHTML = rows.slice(0, 20).map(r =>
+    "<tr>" + headers.map(h => `<td>${r[h] != null ? r[h] : ""}</td>`).join("") + "</tr>"
+  ).join("");
+  previewTable.hidden = false;
+}
+
+document.getElementById("previewBtn").addEventListener("click", () => {
+  const { headers, rows } = parseCsv(csvInput.value);
+  if (!rows.length) { uploadStatus.textContent = "没有可预览的数据"; uploadStatus.classList.add("error"); return; }
+  uploadStatus.textContent = `解析到 ${rows.length} 行`;
+  uploadStatus.classList.remove("error");
+  renderPreview(headers, rows);
+});
+
+document.getElementById("uploadBtn").addEventListener("click", async () => {
+  const cfg = DATA_TYPES[dataTypeSelect.value];
+  const { headers, rows } = parseCsv(csvInput.value);
+  if (!rows.length) { uploadStatus.textContent = "没有可上传的数据"; uploadStatus.classList.add("error"); return; }
+  renderPreview(headers, rows);
+  const payloadRows = coerceRows(rows, cfg);
+  uploadStatus.textContent = `上传中… (${payloadRows.length} 行)`;
+  uploadStatus.classList.remove("error");
+  try {
+    const res = await api(cfg.endpoint, { method: "POST", body: JSON.stringify({ rows: payloadRows }) });
+    resultBox.hidden = false;
+    const summary = document.getElementById("resultSummary");
+    const errTable = document.getElementById("errorTable");
+    const errBody = errTable.querySelector("tbody");
+    summary.textContent = `成功导入 ${res.created} 行，失败 ${res.errors.length} 行`;
+    summary.classList.toggle("error", res.errors.length > 0);
+    if (res.errors.length) {
+      errTable.hidden = false;
+      errBody.innerHTML = res.errors.map(e => `<tr><td>${e.row + 1}</td><td>${e.error}</td></tr>`).join("");
+    } else {
+      errTable.hidden = true;
+    }
+    uploadStatus.textContent = "";
+    showToast(`导入完成: 成功 ${res.created} / 失败 ${res.errors.length}`, res.errors.length > 0);
+  } catch (e) {
+    uploadStatus.textContent = "上传失败: " + e.message;
+    uploadStatus.classList.add("error");
+    showToast("上传失败: " + e.message, true);
+  }
+});
+
+// --- 员工账号管理 ---
+const roleChecks = document.getElementById("roleChecks");
+const userStatus = document.getElementById("userStatus");
+
+async function loadRoles() {
+  const roles = await api("/api/users/roles");
+  roleChecks.innerHTML = "";
+  roles.forEach(r => {
+    const label = document.createElement("label");
+    label.style.cssText = "display:flex; align-items:center; gap:4px; font-size:12px; font-weight:normal;";
+    const cb = document.createElement("input");
+    cb.type = "checkbox"; cb.value = r; cb.name = "role";
+    label.appendChild(cb);
+    label.appendChild(document.createTextNode(r));
+    roleChecks.appendChild(label);
+  });
+}
+
+async function loadUsers() {
+  const users = await api("/api/users/");
+  const tbody = document.querySelector("#usersTable tbody");
+  tbody.innerHTML = users.map(u =>
+    `<tr><td>${u.username}</td><td>${u.full_name || ""}</td><td>${(u.roles || []).join(", ")}</td></tr>`
+  ).join("");
+}
+
+document.getElementById("createUserBtn").addEventListener("click", async () => {
+  const username = document.getElementById("newUsername").value.trim();
+  const full_name = document.getElementById("newFullname").value.trim();
+  const password = document.getElementById("newPassword").value;
+  const roles = Array.from(roleChecks.querySelectorAll("input[name=role]:checked")).map(cb => cb.value);
+  if (!username || !password) {
+    userStatus.textContent = "用户名和密码必填";
+    userStatus.classList.add("error");
+    return;
+  }
+  userStatus.textContent = "创建中…";
+  userStatus.classList.remove("error");
+  try {
+    await api("/api/users/", { method: "POST", body: JSON.stringify({ username, full_name, password, roles }) });
+    userStatus.textContent = "已创建 " + username;
+    showToast("员工账号创建成功: " + username);
+    document.getElementById("newUsername").value = "";
+    document.getElementById("newFullname").value = "";
+    document.getElementById("newPassword").value = "";
+    roleChecks.querySelectorAll("input[name=role]").forEach(cb => cb.checked = false);
+    await loadUsers();
+  } catch (e) {
+    userStatus.textContent = "创建失败: " + e.message;
+    userStatus.classList.add("error");
+    showToast("创建账号失败: " + e.message, true);
+  }
+});
+
+function init() {
+  document.getElementById("adminBody").hidden = false;
+  loadRoles();
+  loadUsers();
+}
+
+initPage("/admin", init);
+</script>
+</body>
+</html>
